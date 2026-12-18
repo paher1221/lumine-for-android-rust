@@ -3,11 +3,13 @@ package com.moi.lumine
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import com.moi.lumine.keepalive.KeepAlive
 import com.moi.lumine.repository.AppRoutingMode
@@ -20,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,7 +38,7 @@ class LumineVpnService : VpnService() {
         Thread(r, "lumine-lifecycle").apply { isDaemon = false }
     }
     private val serviceScope = CoroutineScope(SupervisorJob() + transitionExecutor.asCoroutineDispatcher())
-    private val repository by lazy { ConfigRepository(applicationContext) }
+    private val repository by lazy { ConfigRepository.get(applicationContext) }
     private val transitionLock = Any()
     @Volatile private var logPumpJob: Job? = null
     @Volatile private var watchdogJob: Job? = null
@@ -67,7 +70,7 @@ class LumineVpnService : VpnService() {
             startForeground(NOTIFICATION_ID, buildNotification("正在停止代理"))
             repository.resetCrashCounter()
             suppressAutoRestart = false
-            repository.setVpnShouldRun(false)
+            clearShouldRun()
             VpnRuntimeState.setStatus("stopping", "正在停止代理")
             stopVpn()
             return START_NOT_STICKY
@@ -85,7 +88,7 @@ class LumineVpnService : VpnService() {
         if (shouldRecover && suppressAutoRestart) {
             Log.w("LumineVpn", "Suppressing auto-recovery after repeated crashes")
             startForeground(NOTIFICATION_ID, buildNotification("已停止自动恢复"))
-            repository.setVpnShouldRun(false)
+            clearShouldRun()
             VpnRuntimeState.setActive(false)
             VpnRuntimeState.setStatus("idle", "多次异常退出，已停止自动恢复代理")
             stopSelf()
@@ -103,11 +106,13 @@ class LumineVpnService : VpnService() {
         if (targetConfig == null) {
             Log.i("LumineVpn", "Ignoring sticky restart without persisted running state")
             startForeground(NOTIFICATION_ID, buildNotification("待机"))
+            stopForeground(STOP_FOREGROUND_REMOVE)
             if (!Mobile.isRunning() && VpnRuntimeState.status.value.phase != "error") {
                 VpnRuntimeState.setActive(false)
                 VpnRuntimeState.setStatus("idle", "点此启动服务")
             }
-            return START_STICKY
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         configName = targetConfig
@@ -199,7 +204,7 @@ class LumineVpnService : VpnService() {
                             updateNotification("启动失败: $error")
                             VpnRuntimeState.setActive(false)
                             VpnRuntimeState.setStatus("error", "启动失败: $error")
-                            repository.setVpnShouldRun(false)
+                            clearShouldRun()
                             stopVpn()
                         } else {
                             coreStarted = true
@@ -208,6 +213,7 @@ class LumineVpnService : VpnService() {
                             VpnRuntimeState.setActive(true)
                             VpnRuntimeState.setStatus("running", "代理运行中")
                             updateNotification("代理运行中")
+                            KeepAlive.scheduleAll(this@LumineVpnService)
                             startLogPump()
                             startWatchdog()
                             if (consumePendingStopRequest()) {
@@ -219,7 +225,7 @@ class LumineVpnService : VpnService() {
                         Log.e("LumineVpn", "Failed to initialize Go core", e)
                         VpnRuntimeState.setActive(false)
                         VpnRuntimeState.setStatus("error", "核心初始化失败")
-                        repository.setVpnShouldRun(false)
+                        clearShouldRun()
                         stopVpn()
                     } finally {
                         isStarting = false
@@ -229,7 +235,7 @@ class LumineVpnService : VpnService() {
                 isStarting = false
                 VpnRuntimeState.setActive(false)
                 VpnRuntimeState.setStatus("error", "VPN 建立失败")
-                repository.setVpnShouldRun(false)
+                clearShouldRun()
                 serviceScope.launch {
                     stopServiceShell()
                 }
@@ -238,15 +244,15 @@ class LumineVpnService : VpnService() {
             Log.e("LumineVpn", "Failed to start VPN", e)
             isStarting = false
             VpnRuntimeState.setActive(false)
-            VpnRuntimeState.setStatus("error", "启动 VPN 失败")
-            repository.setVpnShouldRun(false)
+            VpnRuntimeState.setStatus("error", e.message?.let { "启动失败：$it" } ?: "启动 VPN 失败")
+            clearShouldRun()
             serviceScope.launch {
                 stopServiceShell()
             }
         }
     }
 
-    private fun stopVpn() {
+    private fun stopVpn(idleMessage: String = DEFAULT_IDLE_MESSAGE) {
         val stopShellImmediately = synchronized(transitionLock) {
             if (isStopping) {
                 Log.i("LumineVpn", "Ignoring duplicate stop request")
@@ -263,7 +269,7 @@ class LumineVpnService : VpnService() {
         if (stopShellImmediately) {
             serviceScope.launch {
                 stopWatchdog()
-                stopServiceShell()
+                stopServiceShell(idleMessage)
             }
             return
         }
@@ -294,7 +300,7 @@ class LumineVpnService : VpnService() {
                     }
                     stopSelf()
                     if (VpnRuntimeState.status.value.phase != "error") {
-                        VpnRuntimeState.setStatus("idle", "点此启动服务")
+                        VpnRuntimeState.setStatus("idle", idleMessage)
                     }
                 }
             } finally {
@@ -305,21 +311,17 @@ class LumineVpnService : VpnService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i("LumineVpn", "Task removed, keeping VPN service alive")
         super.onTaskRemoved(rootIntent)
-        if (KeepAlive.shouldRun(this)) {
-            KeepAlive.scheduleAll(this)
-            stopWatchdog()
-            stopLogPump()
-            serviceScope.launch {
-                performCoreShutdownIfNeeded()
-            }
-            runCatching {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
-            stopSelf()
-            VpnRuntimeState.setActive(false)
-            VpnRuntimeState.setStatus("idle", "点此启动服务")
-        }
+    }
+
+    override fun onRevoke() {
+        Log.w("LumineVpn", "VPN permission revoked or taken over by another VPN")
+        clearShouldRun()
+        VpnRuntimeState.setActive(false)
+        VpnRuntimeState.setStatus("idle", "VPN 权限已撤销或被其它 VPN 接管")
+        stopVpn("VPN 权限已撤销或被其它 VPN 接管")
+        super.onRevoke()
     }
 
     override fun onDestroy() {
@@ -338,7 +340,7 @@ class LumineVpnService : VpnService() {
         isStarting = false
         isStopping = false
         if (VpnRuntimeState.status.value.phase != "error") {
-            VpnRuntimeState.setStatus("idle", "点此启动服务")
+            VpnRuntimeState.setStatus("idle", DEFAULT_IDLE_MESSAGE)
         }
         super.onDestroy()
     }
@@ -351,22 +353,31 @@ class LumineVpnService : VpnService() {
         when (mode) {
             AppRoutingMode.WHITELIST -> {
                 if (packages.isEmpty()) {
-                    builder.addDisallowedApplication(packageName)
-                    return
+                    throw IllegalStateException("白名单模式未选择任何应用")
                 }
                 var added = 0
+                val rejected = mutableListOf<String>()
                 packages.forEach { pkg ->
                     runCatching { builder.addAllowedApplication(pkg) }
                         .onSuccess { added += 1 }
+                        .onFailure { rejected += pkg }
                 }
                 if (added == 0) {
-                    Log.e("LumineVpn", "Whitelist app routing has no valid packages: $packages")
-                    throw IllegalStateException("应用分流白名单中的包名全部无效，已中止启动")
+                    Log.e("LumineVpn", "Whitelist app routing has no valid packages: $rejected")
+                    throw IllegalStateException("白名单所选应用均不可用（未安装或系统不允许加入白名单）")
+                }
+                if (rejected.isNotEmpty()) {
+                    Log.w("LumineVpn", "Ignoring unavailable whitelist packages: $rejected")
                 }
             }
             AppRoutingMode.BYPASS -> {
-                (packages + packageName).forEach { pkg ->
+                val rejected = mutableListOf<String>()
+                (packages + packageName).distinct().forEach { pkg ->
                     runCatching { builder.addDisallowedApplication(pkg) }
+                        .onFailure { rejected += pkg }
+                }
+                if (rejected.isNotEmpty()) {
+                    Log.w("LumineVpn", "Ignoring unavailable bypass packages: $rejected")
                 }
             }
             AppRoutingMode.ALL -> builder.addDisallowedApplication(packageName)
@@ -380,17 +391,18 @@ class LumineVpnService : VpnService() {
         }
 
         if (name == "config") {
-            val tmp = File(filesDir, "$name.json.tmp")
-            assets.open("config_default.json").use { input ->
-                tmp.outputStream().use { output ->
-                    input.copyTo(output)
+            val tmp = File.createTempFile("$name.json.", ".tmp", filesDir)
+            try {
+                assets.open("config_default.json").use { input ->
+                    tmp.outputStream().use { output ->
+                        input.copyTo(output)
+                        output.fd.sync()
+                    }
                 }
-            }
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                if (!tmp.renameTo(target)) {
+                Os.rename(tmp.absolutePath, target.absolutePath)
+            } finally {
+                if (tmp.exists()) {
                     tmp.delete()
-                    throw IllegalStateException("Failed to persist default config atomically")
                 }
             }
             Log.i("LumineVpn", "Created default config at ${target.absolutePath}")
@@ -405,9 +417,16 @@ class LumineVpnService : VpnService() {
             return
         }
         logPumpJob = serviceScope.launch {
-            while (isActive) {
-                publishPendingLogs()
-                delay(300)
+            VpnRuntimeState.isLogCaptureEnabled.collectLatest { enabled ->
+                if (!enabled) {
+                    return@collectLatest
+                }
+                // 丢弃开启捕捉前积压在 Go 侧的历史日志。
+                runCatching { Mobile.getLogs() }
+                while (isActive && VpnRuntimeState.isLogCaptureEnabled.value) {
+                    publishPendingLogs()
+                    delay(300)
+                }
             }
         }
     }
@@ -554,7 +573,7 @@ class LumineVpnService : VpnService() {
     private suspend fun giveUpWatchdogRecovery(reason: String) {
         Log.w("LumineVpn", "Watchdog recovery giving up: $reason")
         suppressAutoRestart = true
-        repository.setVpnShouldRun(false)
+        clearShouldRun()
         VpnRuntimeState.setActive(false)
         VpnRuntimeState.setStatus("error", reason)
         stopServiceShell()
@@ -575,13 +594,15 @@ class LumineVpnService : VpnService() {
             closePendingTunFd()
         }
 
-        publishPendingLogs()
+        if (VpnRuntimeState.isLogCaptureEnabled.value) {
+            publishPendingLogs()
+        }
         coreStarted = false
         coreOwnsTunFd = false
         coreTunFd = null
     }
 
-    private suspend fun stopServiceShell() {
+    private suspend fun stopServiceShell(idleMessage: String = DEFAULT_IDLE_MESSAGE) {
         VpnRuntimeState.setActive(false)
         withContext(Dispatchers.Main) {
             runCatching {
@@ -594,9 +615,14 @@ class LumineVpnService : VpnService() {
             }
             stopSelf()
             if (VpnRuntimeState.status.value.phase != "error") {
-                VpnRuntimeState.setStatus("idle", "点此启动服务")
+                VpnRuntimeState.setStatus("idle", idleMessage)
             }
         }
+    }
+
+    private fun clearShouldRun() {
+        repository.setVpnShouldRun(false)
+        KeepAlive.cancelAll(this)
     }
 
     @Suppress("DEPRECATION")
@@ -609,11 +635,38 @@ class LumineVpnService : VpnService() {
             Notification.Builder(this)
         }
 
+        val openIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_OPEN_REQUEST_CODE,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, LumineVpnService::class.java).setAction(ACTION_STOP)
+        val stopPendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this, NOTIFICATION_STOP_REQUEST_CODE, stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            PendingIntent.getService(
+                this, NOTIFICATION_STOP_REQUEST_CODE, stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
         return builder
             .setContentTitle("Lumine")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "断开连接",
+                stopPendingIntent
+            )
             .build()
     }
 
@@ -642,6 +695,9 @@ class LumineVpnService : VpnService() {
         const val EXTRA_REQUEST_VPN_PERMISSION = "REQUEST_VPN_PERMISSION"
         private const val NOTIFICATION_CHANNEL_ID = "lumine_vpn"
         private const val NOTIFICATION_ID = 1001
+        private const val NOTIFICATION_OPEN_REQUEST_CODE = 1002
+        private const val NOTIFICATION_STOP_REQUEST_CODE = 1003
+        private const val DEFAULT_IDLE_MESSAGE = "点此启动服务"
         private const val WATCHDOG_INTERVAL_MS = 5_000L
         private const val WATCHDOG_RECOVERY_COOLDOWN_MS = 15_000L
         private const val WATCHDOG_BACKOFF_BASE_MS = 5_000L

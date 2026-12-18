@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.collect
 @Composable
 fun RoutingScreen(navController: NavController, viewModel: ConfigViewModel) {
     val config by viewModel.currentConfig.collectAsState()
+    var notice by remember { mutableStateOf<String?>(null) }
     val isConnected by viewModel.isVpnActive.collectAsState()
     var mode by remember { mutableStateOf(config.defaultPolicy.mode ?: "direct") }
     var recentFlow by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -156,10 +157,27 @@ fun RoutingScreen(navController: NavController, viewModel: ConfigViewModel) {
                         viewModel.updateConfig(
                             config.copy(defaultPolicy = config.defaultPolicy.copy(mode = mode))
                         )
-                        viewModel.saveConfig()
+                        viewModel.saveConfig { result ->
+                            if (result.isSuccess) {
+                                notice = "分流设置已保存"
+                            } else {
+                                viewModel.updateConfig(config)
+                                notice = "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("应用并保存设置") }
+            }
+            notice?.let {
+                item {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
             }
         }
     }

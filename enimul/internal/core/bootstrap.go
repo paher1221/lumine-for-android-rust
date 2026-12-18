@@ -24,7 +24,11 @@ var bootstrapLookupIP = func(ctx context.Context, host string) ([]net.IPAddr, er
 }
 
 func resolveBootstrapHost(host string) (string, error) {
-	if host == "" || net.ParseIP(host) != nil {
+	if host == "" {
+		return host, nil
+	}
+	host = normalizeHost(host)
+	if net.ParseIP(host) != nil {
 		return host, nil
 	}
 

@@ -60,6 +60,8 @@ func serveLocalDNSTCP(conn net.Conn, logger log.Logger) {
 			return
 		}
 
-		logger.Info("DNS TCP hijack served:", summarizeDNSPacket(payload), "resp", summarizeDNSPacket(resp), "bytes=", fmt.Sprintf("%d", msgLen))
+		if log.Enabled(logger, log.LevelInfo) {
+			logger.Info("DNS TCP hijack served:", summarizeDNSPacket(payload), "resp", summarizeDNSPacket(resp), "bytes=", fmt.Sprintf("%d", msgLen))
+		}
 	}
 }

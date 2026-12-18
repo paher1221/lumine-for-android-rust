@@ -4,29 +4,25 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
 import com.moi.lumine.repository.ConfigRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 class LumineQuickSettingsTileService : TileService() {
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var listenJob: Job? = null
     private var lastRenderedState = -1
-    private var tileListening = false
     private var lastActionAt = 0L
-
-    private val updater = object : Runnable {
-        override fun run() {
-            renderState()
-            if (tileListening) {
-                handler.postDelayed(this, REFRESH_INTERVAL_MS)
-            }
-        }
-    }
 
     override fun onTileAdded() {
         super.onTileAdded()
@@ -35,16 +31,25 @@ class LumineQuickSettingsTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        tileListening = true
         renderState()
-        handler.removeCallbacks(updater)
-        handler.postDelayed(updater, REFRESH_INTERVAL_MS)
+        listenJob?.cancel()
+        listenJob = scope.launch {
+            combine(VpnRuntimeState.status, VpnRuntimeState.isVpnActive) { status, active ->
+                status.phase to active
+            }.collect { renderState() }
+        }
     }
 
     override fun onStopListening() {
         super.onStopListening()
-        tileListening = false
-        handler.removeCallbacks(updater)
+        listenJob?.cancel()
+        listenJob = null
+    }
+
+    override fun onDestroy() {
+        listenJob?.cancel()
+        scope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -67,17 +72,21 @@ class LumineQuickSettingsTileService : TileService() {
         }
 
         val context = applicationContext
-        val repository = ConfigRepository(context)
+        val repository = ConfigRepository.get(context)
 
         if (running) {
             val stop = Intent(context, LumineVpnService::class.java).apply {
                 action = LumineVpnService.ACTION_STOP
             }
-            runCatching { context.startService(stop) }
+            val stopRequested = runCatching {
+                ContextCompat.startForegroundService(context, stop)
+            }.isSuccess
+            if (!stopRequested) {
+                openMainActivity()
+            }
+            renderState()
             return
         }
-
-        repository.setVpnShouldRun(true)
 
         val vpnIntent = VpnService.prepare(context)
         if (vpnIntent != null) {
@@ -93,20 +102,20 @@ class LumineQuickSettingsTileService : TileService() {
             putExtra(LumineVpnService.EXTRA_CONFIG_NAME, repository.getSelectedConfigName())
         }
         val started = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(context, start)
-            } else {
-                context.startService(start)
-            }
+            ContextCompat.startForegroundService(context, start)
         }
         if (started.isFailure) {
-            startActivityAndCollapseCompat(
-                Intent(context, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
+            openMainActivity()
         }
         renderState()
+    }
+
+    private fun openMainActivity() {
+        startActivityAndCollapseCompat(
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
     }
 
     private fun renderState() {
@@ -132,7 +141,6 @@ class LumineQuickSettingsTileService : TileService() {
     }
 
     companion object {
-        private const val REFRESH_INTERVAL_MS = 800L
         private const val MIN_ACTION_INTERVAL_MS = 500L
     }
 

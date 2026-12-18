@@ -20,8 +20,8 @@ class BootReceiver : BroadcastReceiver() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
             try {
-                KeepAlive.tryRestart(context)
                 KeepAlive.scheduleAll(context)
+                KeepAlive.recover(context)
             } finally {
                 pendingResult.finish()
                 scope.cancel()

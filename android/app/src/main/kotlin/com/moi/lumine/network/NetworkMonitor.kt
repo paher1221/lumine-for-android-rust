@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -38,14 +39,18 @@ object NetworkMonitor {
     private const val CHANGE_DEBOUNCE_MS = 500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
     private val _status = MutableStateFlow(NetworkStatus())
     val status: StateFlow<NetworkStatus> = _status
 
     private var manager: ConnectivityManager? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
     private val registered = AtomicBoolean(false)
-    private var lastChangeAt = 0L
+    private var pendingLabel: String? = null
+    private var debounceJob: Job? = null
+    private var debounceToken = 0L
     private var detectJob: Job? = null
+    private var detectGeneration = 0L
 
     fun start(context: Context) {
         if (registered.get()) return
@@ -54,16 +59,16 @@ object NetworkMonitor {
         manager = cm
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                handleEvent(app, cm, network, "网络可用")
+                handleEvent(app, cm, "网络可用")
             }
 
             override fun onLost(network: Network) {
-                handleEvent(app, cm, null, "网络丢失")
+                handleEvent(app, cm, "网络丢失")
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                 if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    handleEvent(app, cm, network, "网络已切换")
+                    handleEvent(app, cm, "网络已切换")
                 }
             }
         }
@@ -71,7 +76,7 @@ object NetworkMonitor {
         callback = cb
         runCatching { cm.registerDefaultNetworkCallback(cb) }
             .onSuccess {
-                scope.launch { detect(app, cm, cm.activeNetwork, null) }
+                launchDetect(app, cm, null)
             }
             .onFailure {
                 registered.set(false)
@@ -83,7 +88,13 @@ object NetworkMonitor {
 
     fun refresh(context: Context) {
         val cm = manager ?: context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        scope.launch { detect(context.applicationContext, cm, cm.activeNetwork, "手动刷新") }
+        synchronized(lock) {
+            debounceToken += 1
+            debounceJob?.cancel()
+            debounceJob = null
+            pendingLabel = null
+        }
+        launchDetect(context.applicationContext, cm, "手动刷新")
     }
 
     fun stop() {
@@ -92,25 +103,62 @@ object NetworkMonitor {
         if (registered.compareAndSet(true, false)) {
             cb?.let { runCatching { manager?.unregisterNetworkCallback(it) } }
             manager = null
+            synchronized(lock) {
+                debounceToken += 1
+                debounceJob?.cancel()
+                debounceJob = null
+                pendingLabel = null
+                detectJob?.cancel()
+                detectJob = null
+                detectGeneration += 1
+            }
         }
     }
 
-    private fun handleEvent(app: Context, cm: ConnectivityManager, network: Network?, label: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastChangeAt < CHANGE_DEBOUNCE_MS) return
-        lastChangeAt = now
+    private fun handleEvent(app: Context, cm: ConnectivityManager, label: String) {
+        synchronized(lock) {
+            pendingLabel = label
+            val token = ++debounceToken
+            debounceJob?.cancel()
+            debounceJob = scope.launch {
+                kotlinx.coroutines.delay(CHANGE_DEBOUNCE_MS)
+                flushPendingEvent(app, cm, token)
+            }
+        }
+    }
+
+    private fun flushPendingEvent(app: Context, cm: ConnectivityManager, token: Long) {
+        val label = synchronized(lock) {
+            if (token != debounceToken) return
+            val current = pendingLabel
+            pendingLabel = null
+            debounceJob = null
+            current
+        } ?: return
+
         runCatching { mobile.Mobile.onNetworkChanged() }
             .onSuccess { Log.i(TAG, "$label: engine caches cleared") }
             .onFailure { Log.w(TAG, "$label: onNetworkChanged failed", it) }
-        detectJob?.cancel()
-        detectJob = scope.launch { detect(app, cm, network, label) }
+        launchDetect(app, cm, label)
+    }
+
+    private fun launchDetect(app: Context, cm: ConnectivityManager, label: String?) {
+        synchronized(lock) {
+            detectGeneration += 1
+            val generation = detectGeneration
+            detectJob?.cancel()
+            detectJob = scope.launch {
+                detect(app, cm, cm.activeNetwork, label, generation)
+            }
+        }
     }
 
     private suspend fun detect(
         app: Context,
         cm: ConnectivityManager,
         network: Network?,
-        label: String?
+        label: String?,
+        generation: Long
     ) {
         val now = System.currentTimeMillis()
         val target = network ?: cm.activeNetwork
@@ -118,7 +166,7 @@ object NetworkMonitor {
         val v6 = ipv6Available(linkProps)
         // K12: load actual user DNS config instead of default LumineConfig()
         val dnsConfig = loadActiveDnsConfig(app)
-        val prefix = if (v6 != true) detectNat64Prefix(dnsConfig) else null
+        val prefix = if (v6 == true) detectNat64Prefix(dnsConfig) else null
         val hasDefault = cm.activeNetwork != null
         val status = NetworkStatus(
             ipv6Available = v6,
@@ -127,6 +175,9 @@ object NetworkMonitor {
             lastEvent = label ?: "已检测",
             lastEventAt = now
         )
+        synchronized(lock) {
+            if (generation != detectGeneration) return
+        }
         _status.value = status
         Log.i(
             TAG,
@@ -151,7 +202,7 @@ object NetworkMonitor {
      */
     private suspend fun loadActiveDnsConfig(app: Context): DnsConfig {
         return try {
-            val repo = ConfigRepository(app)
+            val repo = ConfigRepository.get(app)
             val selectedName = repo.getSelectedConfigName()
             repo.loadConfig(selectedName)?.dns ?: LumineConfig().dns
         } catch (e: Exception) {
@@ -179,15 +230,28 @@ object NetworkMonitor {
         }
         try {
             val conn = url.openConnection() as HttpURLConnection
+            try {
             conn.connectTimeout = 8000
             conn.readTimeout = 8000
             conn.setRequestProperty("Accept", "application/dns-json")
             if (conn.responseCode !in 200..299) {
-                conn.disconnect()
                 return@withContext null
             }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
+            val text = conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    if (total > MAX_DOH_RESPONSE_BYTES) {
+                        throw IllegalStateException("DoH response too large")
+                    }
+                    out.write(buffer, 0, count)
+                }
+                out.toString("UTF-8")
+            }
             val answers = JSONObject(text).optJSONArray("Answer") ?: return@withContext null
             for (i in 0 until answers.length()) {
                 val data = answers.optJSONObject(i)?.optString("data") ?: continue
@@ -216,9 +280,14 @@ object NetworkMonitor {
                 }
             }
             null
+            } finally {
+                conn.disconnect()
+            }
         } catch (e: Exception) {
             Log.d(TAG, "detectNat64Prefix failed: ${e.message}")
             null
         }
     }
+
+    private const val MAX_DOH_RESPONSE_BYTES = 128 * 1024
 }

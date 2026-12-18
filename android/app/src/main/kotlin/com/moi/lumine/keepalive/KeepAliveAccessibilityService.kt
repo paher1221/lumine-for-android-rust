@@ -14,6 +14,8 @@ class KeepAliveAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         Log.d("KeepAlive", "无障碍服务已连接，检查代理服务")
-        KeepAlive.tryRestart(this)
+        if (!KeepAlive.shouldRun(this)) return
+        KeepAlive.scheduleAll(this)
+        KeepAlive.recover(this)
     }
 }

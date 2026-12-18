@@ -116,10 +116,12 @@ func stop() (err error) {
 	restapi.Stop()
 	if _defaultDevice != nil {
 		_defaultDevice.Close()
+		_defaultDevice = nil
 	}
 	if _defaultStack != nil {
 		_defaultStack.Close()
 		_defaultStack.Wait()
+		_defaultStack = nil
 	}
 	return nil
 }

@@ -119,6 +119,12 @@ func StartLumine(fd int, configName string) string {
 
 	lumine.ResetStats()
 
+	// Claim any low-numbered free descriptors that still carry a previous
+	// owner's fdsan tag before this start opens files or sockets. The tags
+	// are left behind by native/Java code closing descriptors without fdsan
+	// bookkeeping and would otherwise make a later open abort in fdsan.
+	quarantineSummary := QuarantineStaleFdsanTags()
+
 	configPath := filepath.Join(getWorkingDir(), configName+".json")
 
 	_, _, err := lumine.LoadConfig(configPath)
@@ -141,7 +147,21 @@ func StartLumine(fd int, configName string) string {
 	if err != nil {
 		return fmt.Sprintf("dup tun fd error: %v", err)
 	}
-	mainLogger.Info(fmt.Sprintf("tun fd provenance: original=%d engine_dup=%d (untagged, closed by engine on stop)", fd, tunFd))
+
+	// A previous native owner of this fd number may have closed it without
+	// fdsan bookkeeping, leaving a stale owner tag behind. The dup result is
+	// exclusively ours, so any tag on it is stale; clear it before exposing
+	// the descriptor to the rest of the process. Otherwise engine's raw close
+	// leaves the tag for the next Java/native user of the same fd number.
+	inheritedTag := clearInheritedFdsanTag(tunFd)
+	provenance := fmt.Sprintf("tun fd provenance: original=%d engine_dup=%d (untagged, closed by engine on stop)", fd, tunFd)
+	if inheritedTag != 0 {
+		provenance += fmt.Sprintf("; cleared stale fdsan tag type=%s", fdsanOwnerTypeName(inheritedTag))
+	}
+	if quarantineSummary != "" {
+		provenance += "; " + quarantineSummary
+	}
+	mainLogger.Info(provenance)
 
 	engine.Insert(&engine.Key{
 		Device:   fmt.Sprintf("fd://%d", tunFd),
@@ -170,6 +190,9 @@ func StopLumine() {
 	engine.ClearCustomProxy()
 	lumine.StopIPPools()
 	dial.StopLocalAddrMonitor()
+	if summary := QuarantineStaleFdsanTags(); summary != "" {
+		mainLogger.Info("fdsan after stop: " + summary)
+	}
 	isRunning = false
 	lumine.SetLogWriter(nil)
 	closeSessionLog()

@@ -39,8 +39,15 @@ type consoleLogger struct {
 	prefix string
 }
 
+func (l *consoleLogger) Enabled(lvl Level) bool {
+	if l.lvl == Disabled {
+		return false
+	}
+	return lvl >= l.lvl
+}
+
 func (l *consoleLogger) output(lvl Level, args []any) {
-	if lvl < l.lvl {
+	if !l.Enabled(lvl) {
 		return
 	}
 

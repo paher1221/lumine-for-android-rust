@@ -8,39 +8,48 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import mobile.Mobile
 
 class LumineApp : Application() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     override fun onCreate() {
         super.onCreate()
+        configureFdsan()
+        quarantineFdsanTags()
         installCrashLogHandler()
-        enableFdsanWarnIfFlagged()
 
         if (KeepAlive.shouldRun(this)) {
             KeepAlive.scheduleAll(this)
         }
 
         NetworkMonitor.start(this)
-
-        startWatchdog()
     }
 
-    private fun enableFdsanWarnIfFlagged() {
+    private fun quarantineFdsanTags() {
+        runCatching { Mobile.quarantineStaleFdsanTags() }
+            .onSuccess { summary ->
+                if (summary.isNotEmpty()) Log.w("LumineApp", "fdsan: $summary")
+            }
+            .onFailure { Log.e("LumineApp", "quarantineStaleFdsanTags failed: ${it.message}") }
+    }
+
+    private fun configureFdsan() {
         val flag = File(filesDir, "fdsan_warn").exists()
         val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (flag || debuggable) {
             Log.w("LumineApp", "fdsan warn-always enabled (flag=$flag debuggable=$debuggable)")
             runCatching { Mobile.setFdsanWarnOnly(true) }
                 .onFailure { Log.e("LumineApp", "setFdsanWarnOnly failed: ${it.message}") }
+            return
         }
+
+        // The Adreno Vulkan driver on Android 17 calls plain close(2) on a
+        // syncobj descriptor that still carries a unique_fd tag, aborting in
+        // fdsan during RenderThread frame submission. Warn once instead of
+        // aborting in release; the existing quarantine still handles stale
+        // tags left on free descriptor numbers.
+        runCatching { Mobile.setFdsanWarnOnce() }
+            .onSuccess { Log.w("LumineApp", "fdsan warn-once enabled (release safety net)") }
+            .onFailure { Log.e("LumineApp", "setFdsanWarnOnce failed: ${it.message}") }
     }
 
     private fun installCrashLogHandler() {
@@ -72,16 +81,4 @@ class LumineApp : Application() {
         }
     }
 
-    private fun startWatchdog() {
-        scope.launch {
-            while (isActive) {
-                delay(10_000L)
-                if (!KeepAlive.shouldRun(this@LumineApp)) continue
-                if (!LumineVpnService.isServiceRunning) {
-                    Log.w("LumineApp", "进程存活但服务已死，拉起代理服务")
-                    KeepAlive.tryRestart(this@LumineApp)
-                }
-            }
-        }
-    }
 }

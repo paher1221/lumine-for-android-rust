@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +22,10 @@ const (
 	// resolvable, which is a different concern from upstream DNS cache
 	// freshness.
 	fakeIPTTLFloor = 60 * time.Second
+	// cleanupInterval throttles full-table expiry scans; Allocate/Lookup
+	// still validate the specific entry they touch, so expired mappings are
+	// never returned between scans.
+	cleanupInterval = time.Second
 )
 
 type fakeIPStore struct {
@@ -32,6 +35,7 @@ type fakeIPStore struct {
 	domainToEntry map[string]fakeIPEntry
 	ipToEntry     map[string]fakeIPEntry
 	now           func() time.Time
+	lastCleanup   time.Time
 }
 
 type fakeIPEntry struct {
@@ -70,7 +74,7 @@ func IsVPNDNSAddress(host string, port int) bool {
 }
 
 func (s *fakeIPStore) Allocate(domain string, lifetime time.Duration) (string, error) {
-	domain = strings.ToLower(domain)
+	domain = normalizeHost(domain)
 	if domain == "" {
 		return "", errors.New("domain is empty")
 	}
@@ -85,10 +89,13 @@ func (s *fakeIPStore) Allocate(domain string, lifetime time.Duration) (string, e
 	s.cleanupExpiredLocked(now)
 
 	if entry, ok := s.domainToEntry[domain]; ok {
-		entry.expiresAt = now.Add(lifetime)
-		s.domainToEntry[domain] = entry
-		s.ipToEntry[entry.ip] = entry
-		return entry.ip, nil
+		if entry.expiresAt.After(now) {
+			entry.expiresAt = now.Add(lifetime)
+			s.domainToEntry[domain] = entry
+			s.ipToEntry[entry.ip] = entry
+			return entry.ip, nil
+		}
+		s.deleteEntryLocked(entry)
 	}
 
 	start := s.next
@@ -138,6 +145,10 @@ func (s *fakeIPStore) LookupDomain(ip string) (string, bool) {
 }
 
 func (s *fakeIPStore) cleanupExpiredLocked(now time.Time) {
+	if !s.lastCleanup.IsZero() && now.Sub(s.lastCleanup) < cleanupInterval {
+		return
+	}
+	s.lastCleanup = now
 	for _, entry := range s.domainToEntry {
 		if !entry.expiresAt.After(now) {
 			s.deleteEntryLocked(entry)

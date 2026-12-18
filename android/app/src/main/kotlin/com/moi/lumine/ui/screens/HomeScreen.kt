@@ -71,7 +71,8 @@ import org.json.JSONObject
 fun HomeScreen(
     navController: NavController,
     viewModel: ConfigViewModel,
-    onToggle: () -> Unit
+    onToggle: () -> Unit,
+    notice: String? = null
 ) {
     val isConnected by viewModel.isVpnActive.collectAsState()
     val selectedConfig by viewModel.selectedConfigDisplayName.collectAsState()
@@ -115,7 +116,7 @@ fun HomeScreen(
         item {
             StatusCard(
                 isConnected = isConnected,
-                statusMessage = vpnStatus.message,
+                statusMessage = notice ?: vpnStatus.message,
                 isBusy = vpnStatus.phase == "authorizing" || vpnStatus.phase == "starting" || vpnStatus.phase == "stopping"
             ) {
                 onToggle()
@@ -506,4 +507,3 @@ private fun statusContentTransform(): ContentTransform {
         (fadeOut(animationSpec = tween(durationMillis = duration)) +
             slideOutVertically(animationSpec = tween(durationMillis = duration)) { -it / 4 })
 }
-

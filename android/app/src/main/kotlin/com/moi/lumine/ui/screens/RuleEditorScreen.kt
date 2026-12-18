@@ -41,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.moi.lumine.model.Policy
@@ -63,6 +64,7 @@ private data class ModeOpt(val id: String, val label: String, val desc: String, 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RuleEditorScreen(navController: NavController, viewModel: ConfigViewModel, type: String) {
+    val context = LocalContext.current
     val config by viewModel.currentConfig.collectAsState()
     val key by viewModel.editingRuleKey.collectAsState()
     val ruleKey = key
@@ -89,6 +91,7 @@ fun RuleEditorScreen(navController: NavController, viewModel: ConfigViewModel, t
     val initialPolicy = existingPolicy ?: Policy()
     val networkStatus by NetworkMonitor.status.collectAsState()
     val ipv6Available = networkStatus.ipv6Available != false
+    val detectedNat64Prefix = networkStatus.nat64Prefix?.takeIf { it.isNotBlank() }
 
     var mode by remember(ruleKey, initialPolicy) { mutableStateOf(initialPolicy.mode ?: "tls-rf") }
     var host by remember(ruleKey, initialPolicy) { mutableStateOf(initialPolicy.host ?: "") }
@@ -98,7 +101,7 @@ fun RuleEditorScreen(navController: NavController, viewModel: ConfigViewModel, t
         mutableStateOf(!initialPolicy.nat64Prefix.isNullOrBlank())
     }
     var nat64Prefix by remember(ruleKey, initialPolicy) {
-        mutableStateOf(initialPolicy.nat64Prefix ?: DEFAULT_NAT64_PREFIX)
+        mutableStateOf(initialPolicy.nat64Prefix ?: detectedNat64Prefix ?: DEFAULT_NAT64_PREFIX)
     }
     var dnsMode by remember(ruleKey, initialPolicy) {
         mutableStateOf(initialPolicy.dnsMode ?: "")
@@ -171,8 +174,18 @@ fun RuleEditorScreen(navController: NavController, viewModel: ConfigViewModel, t
                             config.copy(ipPolicies = newPolicies)
                         }
                         viewModel.updateConfig(updatedConfig)
-                        viewModel.saveConfig()
-                        navController.popBackStack()
+                        viewModel.saveConfig { result ->
+                            if (result.isSuccess) {
+                                navController.popBackStack()
+                            } else {
+                                viewModel.updateConfig(config)
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
                     }) {
                         Icon(Icons.Default.Save, contentDescription = "Save")
                     }
@@ -332,7 +345,7 @@ fun RuleEditorScreen(navController: NavController, viewModel: ConfigViewModel, t
                             if (!nat64Enabled) {
                                 nat64Prefix = ""
                             } else if (nat64Prefix.isBlank()) {
-                                nat64Prefix = DEFAULT_NAT64_PREFIX
+                                nat64Prefix = detectedNat64Prefix ?: DEFAULT_NAT64_PREFIX
                             }
                         }
                         .padding(vertical = 4.dp),
@@ -430,8 +443,17 @@ fun RuleEditorScreen(navController: NavController, viewModel: ConfigViewModel, t
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteDialog = false
-                    viewModel.deleteRule(ruleKey)
-                    navController.popBackStack()
+                    viewModel.deleteRule(ruleKey) { result ->
+                        if (result.isSuccess) {
+                            navController.popBackStack()
+                        } else {
+                            android.widget.Toast.makeText(
+                                context,
+                                "删除失败：${result.exceptionOrNull()?.message ?: "未知错误"}",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
                 }) {
                     Text("删除", color = MaterialTheme.colorScheme.error)
                 }

@@ -86,7 +86,9 @@ func (p *LumineProxy) DialUDP(m *metadata.Metadata) (net.PacketConn, error) {
 		return nil, err
 	}
 	lumine.IncUDPConn()
-	logger.Debug("UDP relay ready for", m.DestinationAddress())
+	if log.Enabled(logger, log.LevelDebug) {
+		logger.Debug("UDP relay ready for", m.DestinationAddress())
+	}
 	return &luminePacketConn{
 		PacketConn: newQueuedPacketConn(lumine.NewSessionPacketConn(pc)),
 		logger:     logger,
@@ -100,31 +102,42 @@ type luminePacketConn struct {
 
 func (pc *luminePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	udpAddr, ok := addr.(*net.UDPAddr)
-	if !ok {
-		var err error
-		udpAddr, err = net.ResolveUDPAddr("udp", addr.String())
-		if err != nil {
-			return 0, err
+	var dstIP net.IP
+	var dstPort int
+	if ok && len(udpAddr.IP) > 0 && udpAddr.Port > 0 {
+		dstIP = udpAddr.IP
+		dstPort = udpAddr.Port
+	} else {
+		addrStr := addr.String()
+		if addrPort, err := netip.ParseAddrPort(addrStr); err == nil {
+			dstIP = net.IP(addrPort.Addr().AsSlice())
+			dstPort = int(addrPort.Port())
+		} else {
+			var err error
+			udpAddr, err = net.ResolveUDPAddr("udp", addrStr)
+			if err != nil {
+				return 0, err
+			}
+			dstIP = udpAddr.IP
+			dstPort = udpAddr.Port
 		}
 	}
-
-	dstIP := udpAddr.IP
-	if addrPort, err := netip.ParseAddrPort(addr.String()); err == nil {
-		dstIP = net.IP(addrPort.Addr().AsSlice())
-	}
-	if len(dstIP) == 0 {
+	if len(dstIP) == 0 || dstPort <= 0 {
 		return 0, fmt.Errorf("invalid udp destination: %v", addr)
 	}
+	originHost := dstIP.String()
 
-	if lumine.IsVPNDNSAddress(dstIP.String(), udpAddr.Port) {
+	if lumine.IsVPNDNSAddress(originHost, dstPort) {
+		if udpAddr == nil {
+			udpAddr = &net.UDPAddr{IP: dstIP, Port: dstPort}
+		}
 		return pc.handleDNSQuery(b, udpAddr)
 	}
 
-	originHost := dstIP.String()
 	plan, err := lumine.PlanRequest(lumine.RequestContext{
 		Source: lumine.RequestSourceMobile,
 		Host:   originHost,
-		Port:   udpAddr.Port,
+		Port:   dstPort,
 	}, pc.logger)
 	if err != nil {
 		return 0, err
@@ -134,16 +147,24 @@ func (pc *luminePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		return 0, fmt.Errorf("blocked by policy: %s", originHost)
 	}
 
-	dst, err := net.ResolveUDPAddr("udp", plan.TargetAddress())
-	if err != nil {
-		return 0, err
+	targetAddr := plan.TargetAddress()
+	var dst *net.UDPAddr
+	if addrPort, parseErr := netip.ParseAddrPort(targetAddr); parseErr == nil {
+		dst = net.UDPAddrFromAddrPort(addrPort)
+	} else {
+		dst, err = net.ResolveUDPAddr("udp", targetAddr)
+		if err != nil {
+			return 0, err
+		}
 	}
-	logDialPlan(pc.logger, "UDP", plan, dst.String())
+	logDialPlan(pc.logger, "UDP", plan, targetAddr)
 	return pc.PacketConn.WriteTo(b, dst)
 }
 
 func (pc *luminePacketConn) handleDNSQuery(payload []byte, addr *net.UDPAddr) (int, error) {
-	pc.logger.Debug("DNS hijack recv:", summarizeDNSPacket(payload))
+	if log.Enabled(pc.logger, log.LevelDebug) {
+		pc.logger.Debug("DNS hijack recv:", summarizeDNSPacket(payload))
+	}
 	resp, err := lumine.HandleDNSQueryPacket(payload)
 	if err != nil {
 		pc.logger.Error("Handle hijacked DNS query:", err)
@@ -158,7 +179,9 @@ func (pc *luminePacketConn) handleDNSQuery(payload []byte, addr *net.UDPAddr) (i
 		return 0, err
 	}
 
-	pc.logger.Debug("DNS hijack resp:", summarizeDNSPacket(resp), "to", addr.String())
+	if log.Enabled(pc.logger, log.LevelDebug) {
+		pc.logger.Debug("DNS hijack resp:", summarizeDNSPacket(resp), "to", addr.String())
+	}
 	return len(payload), nil
 }
 
@@ -167,6 +190,14 @@ func logDialPlan(logger log.Logger, network string, plan lumine.DialPlan, target
 		return
 	}
 
+	level := log.LevelInfo
+	switch plan.Policy.Mode {
+	case lumine.ModeDirect, lumine.ModeRaw:
+		level = log.LevelDebug
+	}
+	if !log.Enabled(logger, level) {
+		return
+	}
 	message := joinPlanLogMessage(network, plan, target)
 	switch plan.Policy.Mode {
 	case lumine.ModeDirect, lumine.ModeRaw:

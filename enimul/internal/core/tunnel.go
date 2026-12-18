@@ -234,7 +234,8 @@ func handleTLS(logger log.Logger, recordLen int,
 	} else if hasECH {
 		logger.Info("ECH detected ", "(SNI=", record[sniStart:sniStart+sniLen], "), ignored")
 		mode = ModeDirect
-	} else if sniStr := string(record[sniStart : sniStart+sniLen]); originHost != sniStr {
+	} else if rawSNI := string(record[sniStart : sniStart+sniLen]); normalizeHost(rawSNI) != normalizeHost(originHost) {
+		sniStr := normalizeHost(rawSNI)
 		logger.Info("Mismatched SNI: ", sniStr)
 		switch p.SniffOverrideMode {
 		case SniffOverrideRouteOnly:

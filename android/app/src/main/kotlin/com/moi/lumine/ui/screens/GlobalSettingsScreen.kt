@@ -159,8 +159,14 @@ fun GlobalSettingsScreen(navController: NavController, viewModel: ConfigViewMode
                             defaultPolicy = config.defaultPolicy.copy(mode = defaultMode)
                         )
                         viewModel.updateConfig(updatedConfig)
-                        viewModel.saveConfig()
-                        notice = "设置已保存"
+                        viewModel.saveConfig { result ->
+                            if (result.isSuccess) {
+                                notice = "设置已保存"
+                            } else {
+                                viewModel.updateConfig(config)
+                                notice = "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                            }
+                        }
                     }) {
                         Icon(Icons.Default.Save, contentDescription = "Save")
                     }
@@ -368,8 +374,14 @@ fun GlobalSettingsScreen(navController: NavController, viewModel: ConfigViewMode
                         TextButton(onClick = {
                             val next = pools - tag
                             viewModel.updateConfig(config.copy(ipPools = next.ifEmpty { null }))
-                            viewModel.saveConfig()
-                            notice = "已删除 IP 池 $tag"
+                            viewModel.saveConfig { result ->
+                                if (result.isSuccess) {
+                                    notice = "已删除 IP 池 $tag"
+                                } else {
+                                    viewModel.updateConfig(config)
+                                    notice = "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                                }
+                            }
                         }) {
                             Text("删除")
                         }
@@ -434,9 +446,15 @@ fun GlobalSettingsScreen(navController: NavController, viewModel: ConfigViewMode
                 val cur = config.ipPools ?: emptyMap()
                 val next = cur + (tag to IPPool(ips = ips, port = port))
                 viewModel.updateConfig(config.copy(ipPools = next))
-                viewModel.saveConfig()
-                showAddPool = false
-                notice = "已保存 IP 池 $tag"
+                viewModel.saveConfig { result ->
+                    if (result.isSuccess) {
+                        showAddPool = false
+                        notice = "已保存 IP 池 $tag"
+                    } else {
+                        viewModel.updateConfig(config)
+                        notice = "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                    }
+                }
             }
         )
     }

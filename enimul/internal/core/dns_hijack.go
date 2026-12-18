@@ -84,12 +84,14 @@ func buildFakeAddressResponse(req *dns.Msg, domain string, qtype uint16) (*dns.M
 	}
 
 	matchedRule := shouldUseFakeIP(domain)
-	logger.Info(
-		"DNS upstream: domain=", domain,
-		" type=", qtypeName,
-		" answers=", summarizeDNSAnswerSet(upstreamResp.Answer),
-		" matched_rule=", boolToText(matchedRule),
-	)
+	if log.Enabled(logger, log.LevelInfo) {
+		logger.Info(
+			"DNS upstream: domain=", domain,
+			" type=", qtypeName,
+			" answers=", summarizeDNSAnswerSet(upstreamResp.Answer),
+			" matched_rule=", boolToText(matchedRule),
+		)
+	}
 	if !matchedRule {
 		logger.Info("DNS fake-ip skip: domain=", domain, " type=", qtypeName, " reason=no_rule")
 		return upstreamResp, nil
@@ -135,7 +137,9 @@ func buildFakeAddressResponse(req *dns.Msg, domain string, qtype uint16) (*dns.M
 	}
 
 	if replaced {
-		logger.Info("DNS fake-ip reply: domain=", domain, " type=", qtypeName, " answers=", summarizeDNSAnswerSet(reply.Answer))
+		if log.Enabled(logger, log.LevelInfo) {
+			logger.Info("DNS fake-ip reply: domain=", domain, " type=", qtypeName, " answers=", summarizeDNSAnswerSet(reply.Answer))
+		}
 		return reply, nil
 	}
 
@@ -162,7 +166,9 @@ func buildFakeAddressResponse(req *dns.Msg, domain string, qtype uint16) (*dns.M
 	}
 
 	reply.Answer = []dns.RR{fakeRR}
-	logger.Info("DNS fake-ip reply: domain=", domain, " type=", qtypeName, " answers=", summarizeDNSAnswerSet(reply.Answer))
+	if log.Enabled(logger, log.LevelInfo) {
+		logger.Info("DNS fake-ip reply: domain=", domain, " type=", qtypeName, " answers=", summarizeDNSAnswerSet(reply.Answer))
+	}
 	return reply, nil
 }
 
@@ -311,6 +317,6 @@ func shouldUseFakeIP(domain string) bool {
 	if domain == "" || domainMatcher == nil {
 		return false
 	}
-	_, found := domainMatcher.Find(strings.ToLower(domain))
+	_, found := domainMatcher.Find(normalizeHost(domain))
 	return found
 }

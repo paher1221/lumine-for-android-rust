@@ -63,30 +63,20 @@ func LoadConfig(filePath string) (string, string, error) {
 	}
 
 	defaultPolicy = conf.DefaultPolicy
+	defaultPolicy.Host = normalizeHostRuleTarget(defaultPolicy.Host)
 
-	hostsMatcher = addrtrie.NewDomainMatcher[string]()
-	for patterns, host := range conf.Hosts {
-		for elem := range strings.SplitSeq(patterns, ";") {
-			for _, pattern := range expandPattern(elem) {
-				hostsMatcher.Add(pattern, host)
-			}
-		}
-	}
-
-	domainMatcher = addrtrie.NewDomainMatcher[*Policy]()
-	for patterns, policy := range conf.DomainPolicies {
-		for elem := range strings.SplitSeq(patterns, ";") {
-			for _, pattern := range expandPattern(elem) {
-				domainMatcher.Add(pattern, &policy)
-			}
-		}
-	}
+	hostsMatcher = buildHostsMatcher(conf.Hosts)
+	domainMatcher = buildDomainMatcher(conf.DomainPolicies)
 
 	ipMatcher = addrtrie.NewIPv4Trie[*Policy]()
 	ipv6Matcher = addrtrie.NewIPv6Trie[*Policy]()
 	for patterns, policy := range conf.IpPolicies {
 		for elem := range strings.SplitSeq(patterns, ";") {
 			for _, ipOrNet := range expandPattern(elem) {
+				ipOrNet = strings.TrimSpace(ipOrNet)
+				if ipOrNet == "" {
+					continue
+				}
 				if isIPv6(ipOrNet) {
 					ipv6Matcher.Insert(ipOrNet, &policy)
 				} else {
@@ -105,6 +95,40 @@ func LoadConfig(filePath string) (string, string, error) {
 	}
 
 	return conf.Socks5Addr, conf.HttpAddr, nil
+}
+
+func buildHostsMatcher(hosts map[string]string) *addrtrie.DomainMatcher[string] {
+	matcher := addrtrie.NewDomainMatcher[string]()
+	for patterns, host := range hosts {
+		target := normalizeHostRuleTarget(host)
+		for elem := range strings.SplitSeq(patterns, ";") {
+			for _, pattern := range expandPattern(elem) {
+				pattern = normalizeHostPattern(pattern)
+				if pattern == "" {
+					continue
+				}
+				matcher.Add(pattern, target)
+			}
+		}
+	}
+	return matcher
+}
+
+func buildDomainMatcher(policies map[string]Policy) *addrtrie.DomainMatcher[*Policy] {
+	matcher := addrtrie.NewDomainMatcher[*Policy]()
+	for patterns, policy := range policies {
+		policy.Host = normalizeHostRuleTarget(policy.Host)
+		for elem := range strings.SplitSeq(patterns, ";") {
+			for _, pattern := range expandPattern(elem) {
+				pattern = normalizeHostPattern(pattern)
+				if pattern == "" {
+					continue
+				}
+				matcher.Add(pattern, &policy)
+			}
+		}
+	}
+	return matcher
 }
 
 // for freelru
@@ -162,19 +186,5 @@ func expandPattern(s string) []string {
 }
 
 func splitByPipe(s string) []string {
-	if s == "" {
-		return []string{""}
-	}
-	result := []string{}
-	curr := ""
-	for i := range s {
-		if s[i] == '|' {
-			result = append(result, curr)
-			curr = ""
-		} else {
-			curr += string(s[i])
-		}
-	}
-	result = append(result, curr)
-	return result
+	return strings.Split(s, "|")
 }

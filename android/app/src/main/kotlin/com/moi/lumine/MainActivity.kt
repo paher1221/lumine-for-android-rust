@@ -1,7 +1,10 @@
 package com.moi.lumine
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
@@ -30,6 +33,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
+import com.moi.lumine.keepalive.KeepAlive
 import com.moi.lumine.repository.ConfigRepository
 import com.moi.lumine.ui.ConfigViewModel
 import com.moi.lumine.ui.Screen
@@ -38,8 +42,15 @@ import com.moi.lumine.ui.theme.LumineTheme
 import mobile.Mobile
 
 class MainActivity : ComponentActivity() {
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    private val vpnPermissionRequest = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeVpnPermissionRequest(intent)
+        requestNotificationPermissionIfNeeded()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.TRANSPARENT
@@ -55,22 +66,52 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 MainContainer(
-                    requestVpnPermission = intent
-                        ?.getBooleanExtra(LumineVpnService.EXTRA_REQUEST_VPN_PERMISSION, false) == true
+                    vpnPermissionRequest = vpnPermissionRequest.intValue
                 )
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeVpnPermissionRequest(intent)
+    }
+
+    private fun consumeVpnPermissionRequest(intent: Intent?) {
+        if (intent?.getBooleanExtra(LumineVpnService.EXTRA_REQUEST_VPN_PERMISSION, false) == true) {
+            intent.removeExtra(LumineVpnService.EXTRA_REQUEST_VPN_PERMISSION)
+            vpnPermissionRequest.intValue += 1
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("lumine_prefs", MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)) return
+        prefs.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true).apply()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    companion object {
+        private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"
+    }
 }
 
 @Composable
-fun MainContainer(requestVpnPermission: Boolean = false) {
+fun MainContainer(vpnPermissionRequest: Int = 0) {
     val context = LocalContext.current
     val navController = rememberNavController()
     val viewModel: ConfigViewModel = viewModel()
     val vpnStatus by viewModel.vpnStatus.collectAsState()
     var toggleLocked by rememberSaveable { mutableStateOf(false) }
     var lastToggleAt by rememberSaveable { mutableLongStateOf(0L) }
+    val cooldownUntil by ToggleCooldown.cooldownUntil.collectAsState()
+    var cooldownNow by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var pendingStartConfig by remember { mutableStateOf<String?>(viewModel.selectedConfigName.value) }
+    val repository = remember { ConfigRepository.get(context) }
 
     LaunchedEffect(vpnStatus.phase) {
         if (vpnStatus.phase != "authorizing" && vpnStatus.phase != "starting" && vpnStatus.phase != "stopping") {
@@ -79,32 +120,44 @@ fun MainContainer(requestVpnPermission: Boolean = false) {
         }
     }
 
-    LaunchedEffect(Unit) {
-        var showing = -1
+    LaunchedEffect(cooldownUntil) {
+        cooldownNow = SystemClock.elapsedRealtime()
+        if (cooldownUntil <= cooldownNow) return@LaunchedEffect
         while (true) {
-            kotlinx.coroutines.delay(200)
-            val remain = ToggleCooldown.remainingMs()
-            if (remain > 0L) {
-                val seconds = ((remain + 999) / 1000).toInt().coerceAtLeast(1)
-                if (seconds != showing) {
-                    showing = seconds
-                    val phase = VpnRuntimeState.status.value.phase
-                    VpnRuntimeState.setStatus(phase, "点击频率过高，请 $seconds 秒后再试")
-                }
-            } else if (showing >= 0) {
-                showing = -1
-                val phase = VpnRuntimeState.status.value.phase
-                val restored = when (phase) {
-                    "running" -> "代理运行中"
-                    "idle" -> "点此启动服务"
-                    "error" -> "启动失败，点击重试"
-                    else -> null
-                }
-                if (restored != null) {
-                    VpnRuntimeState.setStatus(phase, restored)
-                }
+            val now = SystemClock.elapsedRealtime()
+            cooldownNow = now
+            if (now >= cooldownUntil) break
+            kotlinx.coroutines.delay(250)
+        }
+    }
+    val cooldownNotice = if (cooldownUntil > cooldownNow) {
+        val seconds = (((cooldownUntil - cooldownNow) + 999L) / 1000L).toInt().coerceAtLeast(1)
+        "点击频率过高，请 $seconds 秒后再试"
+    } else {
+        null
+    }
+
+    fun clearAutoRestart() {
+        repository.setVpnShouldRun(false)
+        KeepAlive.cancelAll(context)
+        toggleLocked = false
+    }
+
+    fun startService(configName: String?): Boolean {
+        VpnRuntimeState.setStatus("starting", "正在启动服务")
+        val intent = Intent(context, LumineVpnService::class.java).apply {
+            if (configName != null) {
+                putExtra(LumineVpnService.EXTRA_CONFIG_NAME, configName)
             }
         }
+        return runCatching {
+            ContextCompat.startForegroundService(context, intent)
+        }.onFailure { e ->
+            VpnRuntimeState.setStatus("error", e.message?.let { "启动失败：$it" } ?: "启动服务失败")
+            repository.setVpnShouldRun(false)
+            KeepAlive.cancelAll(context)
+            toggleLocked = false
+        }.isSuccess
     }
     
     val vpnRequestLauncher = rememberLauncherForActivityResult(
@@ -112,31 +165,28 @@ fun MainContainer(requestVpnPermission: Boolean = false) {
     ) { result ->
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             VpnRuntimeState.setStatus("starting", "权限已授予，正在启动服务")
-            val intent = Intent(context, LumineVpnService::class.java).apply {
-                putExtra("CONFIG_NAME", viewModel.selectedConfigName.value)
-            }
-            ContextCompat.startForegroundService(context, intent)
+            startService(pendingStartConfig)
         } else {
             VpnRuntimeState.setStatus("idle", "VPN 权限未授予")
-            toggleLocked = false
+            clearAutoRestart()
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vpnPermissionRequest) {
+        val requestVpnPermission = vpnPermissionRequest > 0
+        val shouldRun = repository.shouldVpnBeRunning()
         val shouldAutoRecover = requestVpnPermission ||
-            (ConfigRepository(context).shouldVpnBeRunning() && !LumineVpnService.isServiceRunning)
+            (shouldRun && !LumineVpnService.isServiceRunning)
         if (!shouldAutoRecover) return@LaunchedEffect
 
         val vpnIntent = VpnService.prepare(context)
         if (vpnIntent != null) {
             VpnRuntimeState.setStatus("authorizing", "需要重新授权 VPN 权限")
+            pendingStartConfig = if (shouldRun) null else viewModel.selectedConfigName.value
             vpnRequestLauncher.launch(vpnIntent)
         } else {
             VpnRuntimeState.setStatus("starting", "正在恢复代理")
-            val intent = Intent(context, LumineVpnService::class.java).apply {
-                putExtra("CONFIG_NAME", viewModel.selectedConfigName.value)
-            }
-            ContextCompat.startForegroundService(context, intent)
+            startService(if (shouldRun) null else viewModel.selectedConfigName.value)
         }
     }
 
@@ -147,16 +197,13 @@ fun MainContainer(requestVpnPermission: Boolean = false) {
         }
         toggleLocked = true
         lastToggleAt = now
+        pendingStartConfig = viewModel.selectedConfigName.value
         val vpnIntent = VpnService.prepare(context)
         if (vpnIntent != null) {
             VpnRuntimeState.setStatus("authorizing", "等待 VPN 权限授权")
             vpnRequestLauncher.launch(vpnIntent)
         } else {
-            VpnRuntimeState.setStatus("starting", "正在启动服务")
-            val intent = Intent(context, LumineVpnService::class.java).apply {
-                putExtra("CONFIG_NAME", viewModel.selectedConfigName.value)
-            }
-            ContextCompat.startForegroundService(context, intent)
+            startService(pendingStartConfig)
         }
     }
 
@@ -169,13 +216,13 @@ fun MainContainer(requestVpnPermission: Boolean = false) {
         lastToggleAt = now
         VpnRuntimeState.setStatus("stopping", "正在停止代理")
         val intent = Intent(context, LumineVpnService::class.java).apply {
-            action = "STOP"
+            action = LumineVpnService.ACTION_STOP
         }
         runCatching {
-            context.startService(intent)
+            ContextCompat.startForegroundService(context, intent)
         }.onFailure {
             VpnRuntimeState.setStatus("error", "停止服务失败")
-            toggleLocked = false
+            clearAutoRestart()
         }
     }
 
@@ -203,7 +250,8 @@ fun MainContainer(requestVpnPermission: Boolean = false) {
                 HomeScreen(
                     navController = navController,
                     viewModel = viewModel,
-                    onToggle = { handleToggle() }
+                    onToggle = { handleToggle() },
+                    notice = cooldownNotice
                 )
             }
             composable(Screen.Subscriptions.route) { SubscriptionScreen(navController, viewModel) }

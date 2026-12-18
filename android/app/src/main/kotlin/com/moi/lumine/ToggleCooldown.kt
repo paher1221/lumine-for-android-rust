@@ -2,6 +2,8 @@ package com.moi.lumine
 
 import android.os.SystemClock
 import java.util.ArrayDeque
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 object ToggleCooldown {
 
@@ -10,7 +12,9 @@ object ToggleCooldown {
     private const val COOLDOWN_MS = 3_000L
 
     private val attempts = ArrayDeque<Long>()
-    private var cooldownUntil = 0L
+    private var cooldownEndsAt = 0L
+    private val _cooldownUntil = MutableStateFlow(0L)
+    val cooldownUntil: StateFlow<Long> = _cooldownUntil
 
     enum class Result {
         ALLOWED,
@@ -21,7 +25,7 @@ object ToggleCooldown {
     @Synchronized
     fun acquire(): Result {
         val now = SystemClock.elapsedRealtime()
-        if (now < cooldownUntil) {
+        if (now < cooldownEndsAt) {
             return Result.COOLDOWN_ACTIVE
         }
         while (attempts.isNotEmpty() && now - attempts.first() > WINDOW_MS) {
@@ -30,7 +34,8 @@ object ToggleCooldown {
         attempts.addLast(now)
         if (attempts.size >= MAX_ATTEMPTS) {
             attempts.clear()
-            cooldownUntil = now + COOLDOWN_MS
+            cooldownEndsAt = now + COOLDOWN_MS
+            _cooldownUntil.value = cooldownEndsAt
             return Result.COOLDOWN_STARTED
         }
         return Result.ALLOWED
@@ -38,7 +43,7 @@ object ToggleCooldown {
 
     @Synchronized
     fun remainingMs(): Long {
-        val remain = cooldownUntil - SystemClock.elapsedRealtime()
+        val remain = cooldownEndsAt - SystemClock.elapsedRealtime()
         return if (remain > 0L) remain else 0L
     }
 }

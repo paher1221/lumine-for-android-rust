@@ -38,8 +38,8 @@ func newQueuedPacketConn(base net.PacketConn) *queuedPacketConn {
 }
 
 func (pc *queuedPacketConn) pumpBaseReads() {
+	buf := make([]byte, 64*1024)
 	for {
-		buf := make([]byte, 64*1024)
 		n, addr, err := pc.base.ReadFrom(buf)
 		if err != nil {
 			select {

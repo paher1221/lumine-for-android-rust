@@ -6,36 +6,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import com.moi.lumine.LumineVpnService
-import com.moi.lumine.MainActivity
 
 class ServiceRestartReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (!KeepAlive.shouldRun(context)) {
             KeepAlive.cancelAll(context)
-            consecutiveFailures = 0
             return
         }
-
-        if (LumineVpnService.isServiceRunning) {
-            consecutiveFailures = 0
-            return
-        }
-
-        KeepAlive.tryRestart(context)
-
-        if (LumineVpnService.isServiceRunning) {
-            consecutiveFailures = 0
-            return
-        }
-
-        val delayMs = minOf(
-            BASE_DELAY_MS shl consecutiveFailures.coerceAtMost(6),
-            MAX_DELAY_MS
-        )
-        consecutiveFailures += 1
-        scheduleAlarm(context, delayMs)
+        KeepAlive.recover(context)
     }
 
     companion object {
@@ -46,7 +25,20 @@ class ServiceRestartReceiver : BroadcastReceiver() {
         @Volatile
         private var consecutiveFailures = 0
 
-        fun scheduleAlarm(context: Context, delayMs: Long = BASE_DELAY_MS) {
+        fun scheduleRetry(context: Context) {
+            val delayMs = minOf(
+                BASE_DELAY_MS shl consecutiveFailures.coerceAtMost(6),
+                MAX_DELAY_MS
+            )
+            consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(7)
+            scheduleAlarm(context, delayMs)
+        }
+
+        fun resetRetries() {
+            consecutiveFailures = 0
+        }
+
+        private fun scheduleAlarm(context: Context, delayMs: Long) {
             try {
                 val restartIntent = Intent(context, ServiceRestartReceiver::class.java)
                 val pendingIntent = PendingIntent.getBroadcast(
@@ -55,14 +47,11 @@ class ServiceRestartReceiver : BroadcastReceiver() {
                 )
                 val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val triggerTime = SystemClock.elapsedRealtime() + delayMs
-
-                val showIntent = Intent(context, MainActivity::class.java)
-                val showPending = PendingIntent.getActivity(
-                    context, REQUEST_CODE + 1, showIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerTime,
+                    pendingIntent
                 )
-                val alarmInfo = AlarmManager.AlarmClockInfo(triggerTime, showPending)
-                alarmManager.setAlarmClock(alarmInfo, pendingIntent)
             } catch (_: Exception) {}
         }
 

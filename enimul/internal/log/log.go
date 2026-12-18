@@ -18,6 +18,22 @@ type Logger interface {
 	//io.Closer
 }
 
+type levelEnabler interface {
+	Enabled(Level) bool
+}
+
+// Enabled reports whether logger will emit records at lvl. Loggers that do
+// not implement Enabled are assumed to be enabled, so wrappers stay compatible.
+func Enabled(logger Logger, lvl Level) bool {
+	if logger == nil {
+		return false
+	}
+	if e, ok := logger.(levelEnabler); ok {
+		return e.Enabled(lvl)
+	}
+	return true
+}
+
 func New(out io.Writer, prefix string, lvl Level) Logger {
 	if lvl == Disabled {
 		out = io.Discard

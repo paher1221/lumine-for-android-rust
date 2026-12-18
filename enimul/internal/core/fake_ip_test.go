@@ -61,6 +61,47 @@ func TestFakeIPStoreRefreshesExistingEntryLifetime(t *testing.T) {
 	}
 }
 
+func TestFakeIPStoreExpiredLookupWorksDuringThrottledCleanup(t *testing.T) {
+	store := mustNewFakeIPStore(fakeIPv4CIDR)
+	now := time.Unix(250, 0)
+	store.now = func() time.Time { return now }
+
+	ip, err := store.Allocate("expired.example.com", 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("allocate fake ip: %v", err)
+	}
+	// Another allocation within the cleanup interval must not perform a
+	// full-table scan, but lookup must still reject the expired entry.
+	now = now.Add(600 * time.Millisecond)
+	if _, err := store.Allocate("other.example.com", time.Minute); err != nil {
+		t.Fatalf("allocate second fake ip: %v", err)
+	}
+	if _, stillInMap := store.domainToEntry["expired.example.com"]; !stillInMap {
+		t.Fatal("expected throttled cleanup to leave expired entry unfiltered until lookup")
+	}
+	if domain, ok := store.LookupDomain(ip); ok || domain != "" {
+		t.Fatalf("expired entry must not be returned during throttled cleanup: domain=%q ok=%v", domain, ok)
+	}
+	if _, stillInMap := store.domainToEntry["expired.example.com"]; stillInMap {
+		t.Fatal("lookup should have removed the expired entry")
+	}
+
+	// Once the cleanup interval passes, the next allocation scans the table.
+	store2 := mustNewFakeIPStore(fakeIPv4CIDR)
+	now2 := time.Unix(260, 0)
+	store2.now = func() time.Time { return now2 }
+	if _, err := store2.Allocate("stale.example.com", 500*time.Millisecond); err != nil {
+		t.Fatalf("allocate stale fake ip: %v", err)
+	}
+	now2 = now2.Add(1100 * time.Millisecond)
+	if _, err := store2.Allocate("fresh.example.com", time.Minute); err != nil {
+		t.Fatalf("allocate fresh fake ip: %v", err)
+	}
+	if _, stillInMap := store2.domainToEntry["stale.example.com"]; stillInMap {
+		t.Fatal("expired entry should be removed after cleanup interval")
+	}
+}
+
 func TestFakeIPStoreExhaustionReturnsError(t *testing.T) {
 	// A /31 leaves exactly one usable candidate address after Next(), so
 	// a second distinct domain must fail to allocate.

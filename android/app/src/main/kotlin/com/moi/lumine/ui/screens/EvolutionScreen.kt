@@ -57,7 +57,8 @@ private data class EvoEntry(
     val domain: String,
     val method: String,      // 直连 / TLS分片(经NAT64) / 不可达
     val delayMs: Long?,
-    val ok: Boolean
+    val ok: Boolean,
+    val nat64Prefix: String? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -103,7 +104,7 @@ fun EvolutionScreen(navController: NavController, viewModel: ConfigViewModel) {
                         mapped = withContext(Dispatchers.IO) { probeReal(domain, nat64Prefix) }
                     }
                     if (mapped != null) {
-                        results += EvoEntry(domain, "TLS分片 (NAT64)", mapped, true)
+                        results += EvoEntry(domain, "TLS分片 (NAT64)", mapped, true, nat64Prefix)
                     } else {
                         results += EvoEntry(domain, "不可达", null, false)
                     }
@@ -154,7 +155,7 @@ fun EvolutionScreen(navController: NavController, viewModel: ConfigViewModel) {
                     onDomainsChange = { domainsText = it },
                     enableIpv6 = enableIpv6,
                     onIpv6Change = { enableIpv6 = it },
-                    ipv6Usable = netStatus.ipv6Available == true || nat64Prefix.isNotBlank(),
+                    ipv6Usable = nat64Prefix.isNotBlank(),
                     running = running,
                     progress = progress,
                     total = total,
@@ -192,17 +193,24 @@ fun EvolutionScreen(navController: NavController, viewModel: ConfigViewModel) {
                 TextButton(onClick = {
                     entry?.let { e ->
                         val dp = config.domainPolicies.toMutableMap()
-                        // Keep the mode the probe actually tested: tls-rf
-                        // (fragmented) traffic, with the global NAT64 prefix
-                        // still applied by the core. Writing "direct" here
-                        // would silently disable fragmentation.
-                        dp[e.domain] = com.moi.lumine.model.Policy(mode = "tls-rf")
+                        // Persist both the tested mode and the exact per-policy
+                        // NAT64 prefix used by a successful NAT64 probe.
+                        dp[e.domain] = com.moi.lumine.model.Policy(
+                            mode = "tls-rf",
+                            nat64Prefix = e.nat64Prefix
+                        )
                         viewModel.updateConfig(config.copy(domainPolicies = dp))
-                        viewModel.saveConfig()
+                        viewModel.saveConfig { result ->
+                            if (result.isSuccess) {
+                                tempRules = tempRules - domain
+                                notice = "规则 \"$domain\" 已转为正式规则"
+                            } else {
+                                viewModel.updateConfig(config)
+                                notice = "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                            }
+                        }
                     }
-                    tempRules = tempRules - domain
                     converting = null
-                    notice = "规则 \"$domain\" 已转为正式规则"
                 }) { Text("确认转换") }
             },
             dismissButton = { TextButton(onClick = { converting = null }) { Text("取消") } }
@@ -252,7 +260,11 @@ private fun TestTab(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("启用 IPv6", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        text = if (!ipv6Usable) "当前网络为纯 IPv4（未检测到 NAT64 前缀），不可用" else "不可达域名将通过 NAT64 前缀再次探测",
+                        text = if (!ipv6Usable) {
+                            "当前网络未检测到 NAT64 前缀（需要 IPv6 与支持 JSON 查询的 DoH），不可用"
+                        } else {
+                            "不可达域名将通过检测到的 NAT64 前缀再次探测"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

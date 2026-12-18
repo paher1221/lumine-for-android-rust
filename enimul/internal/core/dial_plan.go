@@ -67,6 +67,7 @@ func PlanRequest(req RequestContext, logger log.Logger) (DialPlan, error) {
 	if req.Host == "" {
 		return DialPlan{}, E.New("request host is empty")
 	}
+	req.Host = normalizeHost(req.Host)
 
 	recoveredDomain := ""
 	planningHost := req.Host
@@ -74,6 +75,7 @@ func PlanRequest(req RequestContext, logger log.Logger) (DialPlan, error) {
 	if isIP {
 		recoveredDomain, _ = defaultResolver.LookupDomain(req.Host)
 		if recoveredDomain != "" {
+			recoveredDomain = normalizeHost(recoveredDomain)
 			if logger != nil {
 				logger.Info("Plan fake-ip recover: ", req.Host, " -> ", recoveredDomain)
 			}

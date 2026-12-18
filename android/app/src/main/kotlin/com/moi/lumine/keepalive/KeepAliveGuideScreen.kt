@@ -64,7 +64,7 @@ fun KeepAliveGuideScreen(
     val items = listOf(
         PermissionItem(
             title = "开启无障碍服务（核心）",
-            description = "手机设置 → 无障碍/辅助功能 → Lumine → 开启。\n划掉app后系统会自动重启此服务，1~3秒内恢复代理",
+            description = "手机设置 → 无障碍/辅助功能 → Lumine → 开启。\n系统重新连接无障碍服务时会立即拉起代理（视系统调度而定）",
             isGranted = isAccessibilityServiceEnabled(context),
             actionLabel = "去设置",
             onClick = { openAccessibilitySettings(context) }
@@ -158,8 +158,8 @@ fun KeepAliveGuideScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "ColorOS、MIUI等国产系统会在用户划掉应用时强制杀死进程，导致代理中断。\n\n" +
-                                    "开启以下权限后，应用才能在后台持续运行，保持代理连接和通知显示。",
+                            text = "ColorOS、MIUI 等系统可能清理后台进程。划掉最近任务不会主动断开代理；前台服务、无障碍重连与 JobScheduler 周期检查（约 15 分钟，受省电策略影响）共同负责系统杀进程后的恢复。\n\n" +
+                                    "开启以下权限可提高后台存活和恢复成功的概率。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
                         )

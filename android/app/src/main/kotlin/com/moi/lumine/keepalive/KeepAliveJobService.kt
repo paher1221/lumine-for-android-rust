@@ -14,13 +14,13 @@ class KeepAliveJobService : JobService() {
         Log.d("KeepAliveJob", "JobScheduler 触发，检查服务状态")
 
         if (!KeepAlive.shouldRun(this)) {
-            jobFinished(params, false)
-            return true
+            return false
         }
 
-        KeepAlive.tryRestart(this)
-        jobFinished(params, false)
-        return true
+        if (!KeepAlive.recover(this)) {
+            Log.w("KeepAliveJob", "后台拉起服务被系统拒绝，等待重试")
+        }
+        return false
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {

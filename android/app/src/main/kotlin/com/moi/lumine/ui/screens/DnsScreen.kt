@@ -91,8 +91,14 @@ fun DnsScreen(navController: NavController, viewModel: ConfigViewModel) {
             dns = config.dns.copy(type = nextType, addr = list.first(), resolvers = list.drop(1).ifEmpty { null })
         )
         viewModel.updateConfig(updated)
-        viewModel.saveConfig()
-        notice = "DNS 节点已更新"
+        viewModel.saveConfig { result ->
+            if (result.isSuccess) {
+                notice = "DNS 节点已更新"
+            } else {
+                viewModel.updateConfig(config)
+                notice = "保存失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+            }
+        }
     }
 
     fun testAll(list: List<String>, nextType: String) {

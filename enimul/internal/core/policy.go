@@ -249,7 +249,7 @@ func (p *Policy) UnmarshalJSON(data []byte) error {
 	} else if *tmp.Host == unsetString {
 		return E.New("host cannot be `\\x00`")
 	} else {
-		p.Host = *tmp.Host
+		p.Host = normalizeHostRuleTarget(*tmp.Host)
 	}
 
 	if tmp.MapTo == nil {
@@ -656,13 +656,14 @@ func genDoHDialFuncFor(dohURL string) (func(ctx context.Context, network, addres
 			return nil, E.WithStr("ip redirect", err)
 		}
 	} else {
+		host = normalizeHost(host)
 		domainPolicy, foundDomainPolicy := domainMatcher.Find(host)
 		if foundDomainPolicy {
 			pol = mergePolicies(domainPolicy, &defaultPolicy)
 		} else {
 			pol = &defaultPolicy
 		}
-		policyHost := pol.Host
+		policyHost := normalizeHostRuleTarget(pol.Host)
 		if strings.HasPrefix(policyHost, noRedirectPrefix) {
 			policyHost = policyHost[1:]
 		}
@@ -716,6 +717,9 @@ func genDoHDialFuncFor(dohURL string) (func(ctx context.Context, network, addres
 func genPolicy(logger log.Logger, originHost string, isIP, returnWhenDomainNotFound bool) (dstHost string, p *Policy, failed, blocked, domainNotFound bool) {
 	var err error
 
+	if !isIP {
+		originHost = normalizeHost(originHost)
+	}
 	isIP = isIP || net.ParseIP(originHost) != nil
 	if isIP {
 		var ipPolicy *Policy
@@ -745,8 +749,8 @@ func genPolicy(logger log.Logger, originHost string, isIP, returnWhenDomainNotFo
 		p = &defaultPolicy
 	}
 
-	noRedirect := strings.HasPrefix(p.Host, noRedirectPrefix)
-	policyHost := p.Host
+	policyHost := normalizeHostRuleTarget(p.Host)
+	noRedirect := strings.HasPrefix(policyHost, noRedirectPrefix)
 	if noRedirect {
 		policyHost = policyHost[1:]
 	}
@@ -754,6 +758,7 @@ func genPolicy(logger log.Logger, originHost string, isIP, returnWhenDomainNotFo
 	var foundInHosts bool
 	if policyHost == "" || policyHost == unsetString {
 		selectedHost, foundInHosts = hostsMatcher.Find(originHost)
+		selectedHost = normalizeHostRuleTarget(selectedHost)
 		noRedirect = strings.HasPrefix(selectedHost, noRedirectPrefix)
 		if noRedirect {
 			selectedHost = selectedHost[1:]

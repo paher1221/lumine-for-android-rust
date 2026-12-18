@@ -204,6 +204,11 @@ func setDNS(c DNSConfig) error {
 			if !isValidHTTPSURL(ep) {
 				return E.New("invalid dns resolver url: " + ep)
 			}
+			normalizedEP, err := normalizeDoHURL(ep)
+			if err != nil {
+				return E.WithStr("normalize dns resolver url", err)
+			}
+			ep = normalizedEP
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			if c.DoHSocks5Addr == "" {
 				dial, err := genDoHDialFuncFor(ep)
@@ -241,9 +246,12 @@ func setDNS(c DNSConfig) error {
 				if httpResp.StatusCode != http.StatusOK {
 					return nil, E.New("bad http status: " + httpResp.Status)
 				}
-				respWire, err := io.ReadAll(httpResp.Body)
+				respWire, err := io.ReadAll(io.LimitReader(httpResp.Body, maxDoHResponseBytes+1))
 				if err != nil {
 					return nil, E.WithStr("read http body", err)
+				}
+				if len(respWire) > maxDoHResponseBytes {
+					return nil, E.New("dns http response too large")
 				}
 				resp := new(dns.Msg)
 				if err = resp.Unpack(respWire); err != nil {
@@ -332,6 +340,27 @@ func setDNS(c DNSConfig) error {
 func isValidHTTPSURL(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.Scheme == "https" && u.Host != ""
+}
+
+const maxDoHResponseBytes = 128 << 10
+
+func normalizeDoHURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return "", E.New("empty DoH host")
+	}
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		u.Host = "[" + host + "]"
+	} else {
+		u.Host = host
+	}
+	return u.String(), nil
 }
 
 type DNSMode uint8
@@ -522,6 +551,9 @@ func doDNSResolve(domain string, mode DNSMode, cacheTTL time.Duration) (string, 
 }
 
 func dnsResolve(domain string, mode DNSMode, cacheTTL time.Duration) (ip string, cached bool, err error) {
+	if net.ParseIP(domain) == nil {
+		domain = normalizeHost(domain)
+	}
 	runtimeStateMu.RLock()
 	cache, group := dnsCache, dnsResolveGroup
 	runtimeStateMu.RUnlock()
@@ -710,6 +742,7 @@ func newDoQClient(endpoint string) *doQClient {
 	if err != nil {
 		host = endpoint
 	}
+	host = normalizeHost(host)
 	return &doQClient{
 		endpoint: endpoint,
 		server:   host,

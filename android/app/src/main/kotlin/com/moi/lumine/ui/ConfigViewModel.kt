@@ -2,6 +2,7 @@ package com.moi.lumine.ui
 
 import android.app.Application
 import android.net.Uri
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.moi.lumine.RuntimeLogSnapshot
@@ -18,7 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 class ConfigViewModel(application: Application) : AndroidViewModel(application) {
-    private val repository = ConfigRepository(application)
+    private val repository = ConfigRepository.get(application)
 
     private val _currentConfig = MutableStateFlow(LumineConfig())
     val currentConfig: StateFlow<LumineConfig> = _currentConfig
@@ -167,9 +168,11 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveConfig() {
+    fun saveConfig(onResult: (Result<Unit>) -> Unit = {}) {
+        val name = _selectedConfigName.value
+        val config = _currentConfig.value
         viewModelScope.launch {
-            repository.saveConfig(_selectedConfigName.value, _currentConfig.value)
+            onResult(repository.saveConfig(name, config))
         }
     }
 
@@ -179,17 +182,28 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setRuleEnabled(key: String, enabled: Boolean) {
         viewModelScope.launch {
-            repository.setRuleEnabled(_selectedConfigName.value, _currentConfig.value, key, enabled)
-            _disabledRuleKeys.value = repository.disabledRuleKeys(_selectedConfigName.value)
-            loadConfig(_selectedConfigName.value)
+            val name = _selectedConfigName.value
+            val result = repository.setRuleEnabled(name, _currentConfig.value, key, enabled)
+            if (result.isFailure) {
+                showToast("保存规则失败：${result.exceptionOrNull()?.message ?: "未知错误"}")
+                return@launch
+            }
+            _disabledRuleKeys.value = repository.disabledRuleKeys(name)
+            loadConfig(name)
         }
     }
 
-    fun deleteRule(key: String) {
+    fun deleteRule(key: String, onResult: (Result<Unit>) -> Unit = {}) {
         viewModelScope.launch {
-            val updated = repository.deleteRule(_selectedConfigName.value, _currentConfig.value, key)
-            _currentConfig.value = updated
-            _disabledRuleKeys.value = repository.disabledRuleKeys(_selectedConfigName.value)
+            val name = _selectedConfigName.value
+            val result = repository.deleteRule(name, _currentConfig.value, key)
+            if (result.isSuccess) {
+                _currentConfig.value = result.getOrThrow()
+                _disabledRuleKeys.value = repository.disabledRuleKeys(name)
+            } else {
+                showToast("删除规则失败：${result.exceptionOrNull()?.message ?: "未知错误"}")
+            }
+            onResult(result.map { })
         }
     }
 
@@ -239,7 +253,7 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
                     isRunning = true
                 )
                 val configName = repository.generateConfigName(trimmedName)
-                repository.saveConfig(configName, config)
+                repository.saveConfig(configName, config).getOrThrow()
 
                 val subscription = SubscriptionProfile(
                     id = configName,
@@ -279,7 +293,7 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
             _subscriptionBusyId.value = subscription.id
             try {
                 val config = repository.downloadConfig(subscription.url)
-                repository.saveConfig(subscription.configName, config)
+                repository.saveConfig(subscription.configName, config).getOrThrow()
                 val updatedSubscription = subscription.copy(updatedAt = System.currentTimeMillis())
                 val updated = _subscriptions.value.map {
                     if (it.id == subscription.id) updatedSubscription else it
@@ -308,24 +322,35 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _isRefreshingAllSubscriptions.value = true
             try {
+                var updatedList = _subscriptions.value
+                var successCount = 0
+                val failures = mutableListOf<String>()
                 for (subscription in items) {
                     _subscriptionBusyId.value = subscription.id
-                    val config = repository.downloadConfig(subscription.url)
-                    repository.saveConfig(subscription.configName, config)
-                    _subscriptions.value = _subscriptions.value.map {
-                        if (it.id == subscription.id) it.copy(updatedAt = System.currentTimeMillis()) else it
+                    try {
+                        val config = repository.downloadConfig(subscription.url)
+                        repository.saveConfig(subscription.configName, config).getOrThrow()
+                        updatedList = updatedList.map {
+                            if (it.id == subscription.id) it.copy(updatedAt = System.currentTimeMillis()) else it
+                        }.sortedWith(
+                            compareByDescending<SubscriptionProfile> { it.updatedAt }
+                                .thenBy { it.name.lowercase() }
+                        )
+                        repository.saveSubscriptions(updatedList)
+                        _subscriptions.value = updatedList
+                        successCount++
+                    } catch (e: Exception) {
+                        failures += "${subscription.name}：${e.message ?: "未知错误"}"
                     }
                 }
-                val normalized = _subscriptions.value
-                    .sortedWith(compareByDescending<SubscriptionProfile> { it.updatedAt }.thenBy { it.name.lowercase() })
-                repository.saveSubscriptions(normalized)
-                _subscriptions.value = normalized
-                if (_selectedConfigName.value in normalized.map { it.configName }) {
+                if (successCount > 0) {
                     loadConfig(_selectedConfigName.value)
                 }
-                _subscriptionMessage.value = "订阅已全部刷新"
-            } catch (e: Exception) {
-                _subscriptionMessage.value = e.message ?: "批量刷新失败"
+                _subscriptionMessage.value = if (failures.isEmpty()) {
+                    "订阅已全部刷新"
+                } else {
+                    "已刷新 $successCount/${items.size}，失败：${failures.joinToString("；")}"
+                }
             } finally {
                 _subscriptionBusyId.value = null
                 _isRefreshingAllSubscriptions.value = false
@@ -354,7 +379,11 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteSubscription(subscription: SubscriptionProfile) {
         viewModelScope.launch {
-            repository.deleteConfig(subscription.configName)
+            val deleted = repository.deleteConfig(subscription.configName)
+            if (deleted.isFailure) {
+                _subscriptionMessage.value = "删除配置失败：${deleted.exceptionOrNull()?.message ?: "未知错误"}"
+                return@launch
+            }
             val updated = _subscriptions.value.filterNot { it.id == subscription.id }
             repository.saveSubscriptions(updated)
             _subscriptions.value = updated
@@ -371,6 +400,10 @@ class ConfigViewModel(application: Application) : AndroidViewModel(application) 
     private fun updateSelectedConfigDisplayName() {
         val match = _subscriptions.value.firstOrNull { it.configName == _selectedConfigName.value }
         _selectedConfigDisplayName.value = match?.name ?: _selectedConfigName.value
+    }
+
+    private fun showToast(message: String) {
+        Toast.makeText(getApplication(), message, Toast.LENGTH_LONG).show()
     }
 
     companion object {
